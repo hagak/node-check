@@ -2,22 +2,20 @@
 # NAME: node-check.sh
 #
 # DESCRIPTION:
-# This script will process an array of nodes to determine if the node is
-# up and running.
+# Checks the Ready condition of every node in a Kubernetes cluster and alerts when one is down. A node that stays down
+# is fenced with the node.kubernetes.io/out-of-service taint, but ONLY after its power is confirmed off: that taint lets
+# its volumes attach to another node, which can corrupt data if the node is in fact still running.
 #
 
 AUTHOR="Jeffrey Gordon"
-RELDATE="11/14/2024"
-VERSION="0.20"
+RELDATE="12/30/2026"
+VERSION="0.30"
 ##############################################################################
 
-### [ Routines ] #############################################################
-required_utils=("expect" "nc" "curl" "strings")
+taint_key="node.kubernetes.io/out-of-service"
+taint_value="nodeshutdown"
 
-# Confirm required utilities are installed.
-for util in "${required_utils[@]}"; do
-  [ -z "$(command -v "$util")" ] && echo "ERROR: the utility '$util' is required to be installed." >&2 && exit 1
-done
+### [ Routines ] #############################################################
 
 # ---[ Usage Statement ]------------------------------------------------------
 __usage() {
@@ -27,18 +25,19 @@ __usage() {
   Check nodes Ready status in k8s.
   ----------------------------------------------------------------------------
 
-  This script will check all nodes in the cluster to determine if any of
-  the nodes are not "Ready". If detected, the script will run a defined failure script.
+  Alerts when a node is not Ready. After node_state_failed_threshold minutes
+  the node is tainted out-of-service, if its power is confirmed off.
 
-  --debug           : Show expect screen scrape in progress.
   -c, --config      : Full path and name of configuration file.
+  -n, --dry-run     : Print taints and notifications instead of doing them.
   -a, --all         : Process all nodes.
-  -r, --recover     : Run the recovery script for a single node
-  -l, --list        : List defined nodes within the script.
+  -p, --power       : Show the power state of a single node (on, off, unknown).
+  -r, --recover     : Remove the out-of-service taint from a single node.
+  -l, --list        : List nodes and their state.
   -h, --help        : This usage statement.
   -v, --version     : Return script version.
 
-  ${0##*/} [--debug] [-c <path/name.config>] [-flags] [-a | <nodename>]
+  ${0##*/} [-c <path/name.config>] [-n] [-a | -l | -p <node> | -r <node>]
 
   Default configuration file: ${configfile}
   "
@@ -53,15 +52,22 @@ __error_message() {
 
 # ---[ How to handle notifications ]------------------------------------------
 # This is a user defined area of how to handle notifications in the script.
-# This can be changed to send email notification or slack channel webhook, etc.
+# You can copy & paste this into your configuration file and change it there.
 
 __send_notification() {
   local message="$1"
-  # Send notification via webhook
-  if [[ -n "$message" ]]; then
-    if curl -X POST -H 'Content-type: application/json' --data '{"text":"'"$message"'"}' "$webhook" > /dev/null 2> /dev/null
-    then
+  [[ -z "$message" ]] && return 0
+
+  if [[ "$dry_run" == "true" ]]; then
+    echo "-- DRY RUN notification: ${message}"
+    return 0
+  fi
+
+  if [[ -n "$webhook" && "$webhook" != "not_defined" ]]; then
+    if curl -sf --max-time 20 -X POST -H 'Content-type: application/json' --data '{"text":"'"$message"'"}' "$webhook" > /dev/null; then
       echo "-- -- Notification sent (${message})"
+    else
+      __error_message "error: webhook notification failed (${message})"
     fi
   fi
 
@@ -70,345 +76,352 @@ __send_notification() {
   fi
 }
 
+# The credentials go to curl on stdin, so they don't show up in the process list.
 __send_pushover() {
   local message="$1"
-  if [[ -n "$message" ]]; then
-    if curl -s --form-string "token=$pushover_token" --form-string "user=$pushover_userkey" --form-string "message=$message" https://api.pushover.net/1/messages.json 2> /dev/null
-    then
-      echo "-- -- Pushover sent (${message})"
-    fi
+  if printf 'form-string = "token=%s"\nform-string = "user=%s"\n' "$pushover_token" "$pushover_userkey" |
+    curl -sf --max-time 20 -K - --form-string "message=$message" https://api.pushover.net/1/messages.json > /dev/null; then
+    echo "-- -- Pushover sent (${message})"
+  else
+    __error_message "error: Pushover notification failed (${message})"
   fi
 }
 
-# ---[ What to do when node recovers ]------------------------
-# This is user defined area of what to do node is recovered.
-# You can copy & paste this into your configuration file instead of
-# making modifications to this script.
+# ---[ kubectl wrapper ]------------------------------------------------------
+__kubectl() {
+  kubectl --context "$context" --request-timeout=15s "$@"
+}
+
+# ---[ Node list ]------------------------------------------------------------
+# One line per node: name, Ready condition (True, False, Unknown), taint keys.
+# The condition is used, not the STATUS column of `kubectl get nodes`: that shows a cordoned, healthy node as
+# "Ready,SchedulingDisabled".
+
+__get_nodes() {
+  __kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.conditions[?(@.type=="Ready")].status}{"\t"}{range .spec.taints[*]}{.key}{","}{end}{"\n"}{end}'
+}
+
+# ---[ Power state of a node ]------------------------------------------------
+# Prints on, off or unknown. Only "off" allows fencing, so print unknown for anything uncertain (no answer, login
+# failed, asleep). Copy it into your configuration file and change it there for IPMI or anything else.
+#
+# This version asks Intel AMT over WS-Management. Needs amt_hosts, amt_user and amt_password in the configuration.
+
+__node_power_state() {
+  local node="$1" host="" entry reply enum state
+  for entry in $amt_hosts; do
+    [[ "${entry%%=*}" == "$node" ]] && host="${entry#*=}"
+  done
+  if [[ -z "$host" || -z "$amt_password" ]]; then
+    echo "unknown"
+    return 0
+  fi
+
+  reply=$(__amt_request "$host" "Enumerate" '<n:Enumerate/>') || { echo "unknown"; return 0; }
+  enum=$(echo "$reply" | tr -d '\r\n' | sed -n 's/.*<[A-Za-z0-9]*:EnumerationContext>\([^<]*\)<.*/\1/p')
+  [[ -z "$enum" ]] && { echo "unknown"; return 0; }
+  reply=$(__amt_request "$host" "Pull" "<n:Pull><n:EnumerationContext>${enum}</n:EnumerationContext><n:MaxElements>999</n:MaxElements><n:MaxCharacters>99999</n:MaxCharacters></n:Pull>") || { echo "unknown"; return 0; }
+  state=$(echo "$reply" | tr -d '\r\n' | sed -n 's/.*<[A-Za-z0-9]*:PowerState>\([0-9]*\)<.*/\1/p')
+
+  # CIM PowerState: 2 = on, 6 = off (hard), 8 = off (soft). The rest is sleep, hibernate or a transition.
+  case "$state" in
+  2) echo "on" ;;
+  6 | 8) echo "off" ;;
+  *) echo "unknown" ;;
+  esac
+}
+
+__amt_request() {
+  local host="$1" action="$2" body="$3"
+  local ns="http://schemas.xmlsoap.org/ws/2004"
+  # amt_curl_options is split into words on purpose.
+  # shellcheck disable=SC2086
+  printf 'user = "%s:%s"\n' "$amt_user" "$amt_password" |
+    curl -sf --max-time 15 -K - --digest $amt_curl_options \
+      -H 'Content-Type: application/soap+xml;charset=UTF-8' \
+      --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Envelope xmlns=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:a=\"${ns}/08/addressing\" xmlns:w=\"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd\" xmlns:n=\"${ns}/09/enumeration\"><Header><a:Action>${ns}/09/enumeration/${action}</a:Action><a:To>/wsman</a:To><w:ResourceURI>http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_AssociatedPowerManagementService</w:ResourceURI><a:MessageID>1</a:MessageID><a:ReplyTo><a:Address>${ns}/08/addressing/role/anonymous</a:Address></a:ReplyTo><w:OperationTimeout>PT15S</w:OperationTimeout></Header><Body>${body}</Body></Envelope>" \
+      "${amt_scheme}://${host}:${amt_port}/wsman"
+}
+
+# Off must be seen twice, so a node that is just power cycling isn't fenced.
+__confirmed_off() {
+  local node="$1"
+  [[ "$(__node_power_state "$node")" == "off" ]] || return 1
+  sleep "$power_recheck_seconds"
+  [[ "$(__node_power_state "$node")" == "off" ]]
+}
+
+# ---[ What to do when node recovers ]----------------------------------------
+# This is user defined area of what to do when a node is recovered. It must return non-zero if it failed; it is then
+# tried again on the next run.
 
 __node_recover_payload() {
   local node="$1"
-  local result=1
-
-  #This example applies taints to the Kubernetes node.
   echo "-- Attempting untaint of node: $node"
-  kubectl taint nodes "$node" node.kubernetes.io/out-of-service=nodeshutdown:NoExecute- 2>&1
-  result=$?
-
-  if [ $result -eq 0 ]; then
-    kubectl taint nodes "$node" node.kubernetes.io/out-of-service=nodeshutdown:NoSchedule- 2>&1
-    result=$?
+  if [[ "$dry_run" == "true" ]]; then
+    echo "-- DRY RUN: remove taint ${taint_key} from $node"
+    return 0
   fi
-
-  if [ $result -eq 0 ]; then
-    message="Node taints removed from $node sucessful."
-  else
-    message="FAILED to remove node taints on $node."
-  fi
+  # Without an effect this removes both the NoExecute and the NoSchedule taint.
+  __kubectl taint nodes "$node" "${taint_key}-"
 }
 
-# ---[ What to do when node unavilable or failed ]------------------------
-# This is user defined area of what to do if node is not available or
-# failed.  You can copy & paste this into your configuration file instead of
-# making modifications to this script.
+# ---[ What to do when node unavailable or failed ]---------------------------
+# This is user defined area of what to do if a node stays down. It is only called when the power is confirmed off.
+# Kubernetes then deletes the pods and detaches the volumes by itself. It must return non-zero if it failed.
 
 __node_failed_payload() {
   local node="$1"
-  local result=1
-
-  #This example applies taints to the Kubernetes node.
   echo "-- Attempting fence of node: $node"
-  kubectl taint nodes "$node" node.kubernetes.io/out-of-service=nodeshutdown:NoExecute --overwrite=true 2>&1
-  result=$?
-
-  if [ $result -eq 0 ]; then
-    kubectl taint nodes "$node" node.kubernetes.io/out-of-service=nodeshutdown:NoSchedule --overwrite=true 2>&1
-    result=$?
+  if [[ "$dry_run" == "true" ]]; then
+    echo "-- DRY RUN: add taint ${taint_key} to $node"
+    return 0
   fi
+  __kubectl taint nodes "$node" "${taint_key}=${taint_value}:NoExecute" "${taint_key}=${taint_value}:NoSchedule" --overwrite=true
+}
 
-  if [ $result -eq 0 ]; then
-    message="Node taints to fence $node sucessful."
-  else
-    message="FAILED to apply node taints on $node."
-  fi
-  
-  IFS=$'\n'
-  for podline in $(kubectl --context $context get pods --all-namespaces -o wide --field-selector spec.nodeName=$node); do
-    IFS=' '
-    set $podline
-    namespace=$1
-    pod=$2
-    status=$4
-    if [[ $status = "Terminating" ]]; then
-      echo "kubectl --context $context delete pod $pod --grace-period=0 --force --namespace $namespace"
+# ---[ State files ]----------------------------------------------------------
+# <node>.down     epoch seconds since when the node is down
+# <node>.fenced   this script tainted the node, so this script may remove the taint
+# <name>.alerted  its age limits how often the same alert is sent
+# An empty file means the same as no file: state is cleared by emptying files, this script never deletes anything.
+
+__set_state() {
+  date +%s > "${statedir}/$1"
+}
+
+__clear_state() {
+  local name
+  for name in "$@"; do
+    if [[ -s "${statedir}/${name}" ]]; then
+      : > "${statedir}/${name}"
     fi
   done
-
- echo "-- -- $message"
-__send_notification "$message"
-
-  return $result
 }
 
+# Succeeds when an alert is due, and records that it was sent.
+__alert_due() {
+  local file="${statedir}/$1.alerted"
+  if [[ -s "$file" && -z "$(find "$file" -mmin "+${node_state_retry_min}")" ]]; then
+    return 1
+  fi
+  __set_state "$1.alerted"
+}
 
-# ---[ Create node State File ]-----------------------------------------------
-# This will create a simple file with the name of the node used to indicate
-# that node is down. The datestamp in seconds (since the UNIX epoch) is written
-# to the file to track when it was marked as down. If the file already exists
-# do not create a new one, need to preserve the timestamp.
+__down_seconds() {
+  echo $(($(date +%s) - $(cat "${statedir}/$1.down")))
+}
 
-__create_node_state() {
-  local node="$1"
-  local result=1
-  echo "Create Node State File"
-  if [[ -n "$node" ]]; then
-    if [[ ! -f "${configdir}/${node}.down" ]]; then
-      if date +%s > "${configdir}/${node}.down"
-      then
-        result=0
-      else
-        __error_message "error: unable to create node state file - ${configdir}/${node}.down"
-      fi
-    fi
-  else
-    __error_message "error: node required"
-    exit 2
+# ---[ The API doesn't answer ]-----------------------------------------------
+# Without a node list nothing is known about the nodes: alert, never fence.
+
+__api_failed() {
+  local count=0
+  [[ -s "${statedir}/api.failures" ]] && count=$(cat "${statedir}/api.failures")
+  count=$((count + 1))
+  echo "$count" > "${statedir}/api.failures"
+  __error_message "error: no node list from cluster $context (failed runs: $count)"
+  if [[ "$count" -ge "$api_failed_threshold" ]] && __alert_due "api"; then
+    __send_notification "ERROR: cannot get nodes of cluster $context, API down? Nodes are not being checked."
+  fi
+}
+
+__api_ok() {
+  __clear_state "api.failures"
+  if [[ -s "${statedir}/api.alerted" ]]; then
+    __clear_state "api.alerted"
+    __send_notification "API of cluster $context answers again."
+  fi
+}
+
+# ---[ A single node ]--------------------------------------------------------
+
+__node_is_down() {
+  local node="$1" taints="$2" down_seconds
+  [[ -s "${statedir}/${node}.down" ]] || __set_state "${node}.down"
+  down_seconds=$(__down_seconds "$node")
+
+  if __alert_due "$node"; then
+    __send_notification "ERROR: $node is not Ready (down for $((down_seconds / 60)) min)."
   fi
 
-  return $result
+  # Already fenced, by this script or by hand.
+  if [[ ",$taints" == *",${taint_key},"* ]]; then
+    echo "-- Node $node is down and already tainted"
+    return 0
+  fi
+
+  if [[ "$down_seconds" -le $((node_state_failed_threshold * 60)) ]]; then
+    echo "-- Node $node down for ${down_seconds}s, threshold is ${node_state_failed_threshold} min"
+    return 0
+  fi
+
+  if ! __confirmed_off "$node"; then
+    echo "-- Node $node reached the threshold, but its power is not confirmed off: not fencing"
+    if __alert_due "${node}.nofence"; then
+      __send_notification "$node is down but NOT confirmed powered off, so it was not fenced. Check it; if it is off, taint it by hand."
+    fi
+    return 0
+  fi
+
+  if __node_failed_payload "$node"; then
+    __set_state "${node}.fenced"
+    __send_notification "$node is powered off: tainted out-of-service so its pods can move."
+  elif __alert_due "${node}.fencefail"; then
+    __send_notification "FAILED to taint $node."
+  fi
 }
 
-# ---[ Check Node State File ]------------------------------------------------
-# Check if a Node State File exists for the specified node.  If it does exist
-# and is older than "node_state_retry_min" (minutes) then update timestamp to
-# now. This will allow a notification to be triggered again.
+__node_is_ready() {
+  local node="$1" taints="$2"
+  [[ -s "${statedir}/${node}.down" ]] || return 0
 
-__check_node_state() {
-  local node="$1"
-  local result=1
-
-  if [[ -n "$node" ]]; then
-    if [[ -f "${configdir}/${node}.down" ]]; then
-      # if Host State File is older than retry minutes, uptime timestamp (allows next notifications again)
-      # return code to allow notification
-      if [[ -n $(find "${configdir}" -name "${node}.down" -mmin "+${node_state_retry_min}" -type f) ]]; then
-        find "${configdir}" -name "${node}.down" -mmin "+${node_state_retry_min}" -type f -exec touch {} \;
-        result=0
+  if [[ ",$taints" == *",${taint_key},"* ]]; then
+    if [[ -s "${statedir}/${node}.fenced" ]]; then
+      if ! __node_recover_payload "$node"; then
+        # Keep the state: the next run tries again.
+        if __alert_due "${node}.untaintfail"; then
+          __send_notification "FAILED to remove the out-of-service taint from $node, will retry."
+        fi
+        return 0
       fi
     else
-      # no existing host state file, return code to allow notification
-      result=0
+      __send_notification "$node is back, but has an out-of-service taint this script did not add. Remove it by hand."
     fi
-  else
-    __error_message "error: node required"
-    exit 2
   fi
-  return $result
-}
 
-# --- [ Get Node Down Duration ]-----------------------------------------------
-# Get the Node down timestamp from the node down file and calculate down
-# duration to now in seconds. Returns number of seconds node has been down.
-
-__get_node_down_duration_seconds() {
-  local node="$1"
-  local result=1
-  local initial_down=""
-  local now=""
-
-  if [[ -n "$node" ]]; then
-    if [[ -f "${configdir}/${node}.down" ]]; then
-      initial_down=$(cat "${configdir}/${node}.down")
-      now=$(date +%s)
-      echo $((now - initial_down))
-    else
-      __error_message "error: node not down"
-      exit 2
-    fi
-  else
-    __error_message "error: node required"
-    exit 2
-  fi
-  return $result
-}
-
-# ---[ Remove Node State File ]------------------------------------------------
-# Delete specified Node State File if it exists
-
-__remove_node_state() {
-  local node="$1"
-  local result=1
-
-  if [[ -n "$node" ]]; then
-    if [[ -f "${configdir}/${node}.down" ]]; then
-      rm "${configdir}/${node}.down" && result=0
-    fi
-  else
-    __error_message "error: node required"
-    exit 2
-  fi
-  return $result
+  __clear_state "${node}.down" "${node}.fenced" "${node}.alerted" "${node}.nofence.alerted" \
+    "${node}.fencefail.alerted" "${node}.untaintfail.alerted"
+  __send_notification "$node is now back on-line."
 }
 
 # ---[ Primary Monitoring Loop ]----------------------------------------------
-# This will loop over each defined hostname to determine if SSH port is open
-# which indicates host is healthy.  If SSH ports are not open, the script will
-# detect if Dropbear ports are opened, if detected it will attempt to answer
-# passphrase prompt with the supplied passphrase
 
 __process_all_nodes() {
-  local passphrase="$1"
-  local result=1
-  local node_down_seconds=""
-  local now=""
-  local context="main" ##add this to options and config
+  local nodes node ready taints
+  if ! nodes=$(__get_nodes) || [[ -z "$nodes" ]]; then
+    __api_failed
+    return 1
+  fi
+  __api_ok
 
-  IFS=$'\n'
-  for nodeline in $(kubectl --context $context get nodes --no-headers); do
-    IFS=' '
-    set $nodeline
-    node=$1
-    readyState=$2
-
-    if [[ $readyState != "Ready" ]]; then
-      if __check_node_state "$node"
-      then
-        __send_notification "ERROR: $node failed. Node down?"
-        __create_node_state "$node"
-      fi
-      # See if host down is longer than host failed threshold
-      node_down_seconds=$(__get_node_down_duration_seconds "$node")
-      if [[ "$node_down_seconds" -gt $((node_state_failed_threshold * 60)) ]];then
-        # Process user defined steps to handle failed dropbear
-        echo "-- Node $node failed threshold reached"
-        __node_failed_payload "$node"
-      else
-        # Calculate when node failed threshold will be reached
-        now=$(date +%s)
-        echo "-- Node $node failed threshold set at: $(date $date_compare_option$(( now + (node_state_failed_threshold * 60) - node_down_seconds)) "$timestamp_format")"
-      fi
+  while IFS=$'\t' read -r node ready taints; do
+    [[ -z "$node" ]] && continue
+    if [[ "$ready" == "True" ]]; then
+      __node_is_ready "$node" "$taints" < /dev/null
     else
-      if __remove_node_state "$node"
-      then
-        __node_recover_payload "$node"
-        __send_notification "$node is now back on-line."
-      fi
+      __node_is_down "$node" "$taints" < /dev/null
     fi
-  done
+  done <<< "$nodes"
 }
 
-# --- [ List Node ]------------------------------------------------
-# List all nodes.
+# --- [ List Nodes ]----------------------------------------------------------
 
 __list_nodes() {
-  local node=""
-  local state=""
-  local now=""
-  now=$(date +%s)
-  echo "Node(s) defined:"
-  IFS=$'\n'
-  for nodeline in $(kubectl  --context $context get nodes --no-headers); do
-    IFS=' '
-    set $nodeline
-    node=$1
-    readyState=$2
-    if [[ -f "${configdir}/${node}.down" ]]; then
-      node_down_seconds=$(__get_node_down_duration_seconds "$node")
-      state="[ Node marked down via state file ${configdir}/${node}.down since $(date $date_compare_option$(( now - node_down_seconds)) "$timestamp_format") ]"
-    else
-      state=""
-    fi
-    echo "${node} ${state}"
-  done
+  local nodes node ready taints state
+  nodes=$(__get_nodes) || return 1
+  while IFS=$'\t' read -r node ready taints; do
+    [[ -z "$node" ]] && continue
+    state=""
+    [[ -s "${statedir}/${node}.down" ]] && state=" [ down for $(($(__down_seconds "$node") / 60)) min ]"
+    echo "${node} Ready=${ready} taints=${taints:-none}${state}"
+  done <<< "$nodes"
 }
 
 # --- [ Load Configuration File ]---------------------------------------------
 __load_config_file() {
-  local configfile="$1"
-
   echo "-- ${0##*/} v${VERSION}: Loading configuration file: $configfile"
-  if [ -f "$configfile" ]; then
+  if [[ -f "$configfile" ]]; then
     # shellcheck source=/dev/null
     source "$configfile"
   else
     __error_message "error: configuration file not found."
-    #exit 2
+  fi
+  if [[ -n "${host_state_retry_min:-}${host_state_failed_threshold:-}" ]]; then
+    __error_message "warning: host_state_* settings are ignored, rename them to node_state_*"
   fi
 }
 
-# --- [ Define Constants / Default Values ]------------------------------------
-FALSE=0
-TRUE=1
-DEBUG="$FALSE"
-timestamp_format="+%Y-%m-%dT%H:%M:%S%z"  # 2023-09-25T12:56:02-0400
-
-if date --version >/dev/null 2>&1 ; then
-    echo Using GNU date
-    date_compare_option="-d @"
-else
-    echo Not using GNU date
-    date_compare_option="-j -r "
-fi
+# --- [ Define Constants / Default Values ]-----------------------------------
+timestamp_format="+%Y-%m-%dT%H:%M:%S%z" # 2023-09-25T12:56:02-0400
 
 # Default values, use the config file to override these!
 configdir="$HOME/.config/node-check"
 configfile="${configdir}/node-check.conf"
 context="main"
-hostnames=("localhost")
-node_state_retry_min="59" # minutes
-node_state_failed_threshold="10" # minutes
+node_state_retry_min="59"        # minutes between repeats of the same alert
+node_state_failed_threshold="10" # minutes down before fencing is considered
+api_failed_threshold="3"         # failed runs in a row before alerting
+power_recheck_seconds="10"       # wait between the two power checks
 webhook="not_defined"
-
-# Make sure directory to hold state information exists
-if ! mkdir -p "${configdir}"
-then
-  __error_message "error: unable to create state directory: ${configdir}"
-  exit 2
-fi
+pushover_token=""
+pushover_userkey=""
+amt_hosts=""                     # "node1=address1 node2=address2"
+amt_user="admin"
+amt_password=""
+amt_scheme="http"                # https if AMT uses TLS
+amt_port="16992"                 # 16993 with TLS
+amt_curl_options=""              # e.g. "--cacert /path/ca.pem"
 
 # --- [ Process Argument List ]-----------------------------------------------
-if [ "$#" -ne 0 ]; then
-  while [ "$#" -gt 0 ]
-  do
-    case "$1" in
-    -a|--all)
-      __load_config_file "$configfile"
-      __process_all_nodes
-      ;;
-    -c|--config)
-      configfile=$2
-      ;;
-    --debug)
-      DEBUG="$TRUE"
-      ;;
-    -h|--help)
-      __usage
-      exit 0
-      ;;
-    -l|--list)
-      __load_config_file "$configfile"
-      __list_nodes
-      ;;
-    -r|--recover)
-      __load_config_file "$configfile"
-      __node_recover_payload "$2"
-      ;;
-    -v|--version)
-      echo "$VERSION"
-      exit 0
-      ;;
-    --)
-      break
-      ;;
-    -*)
-      __error_message "Invalid option '$1'. Use --help to see the valid options"
+dry_run="false"
+action=""
+target=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+  -a | --all) action="all" ;;
+  -l | --list) action="list" ;;
+  -n | --dry-run) dry_run="true" ;;
+  -c | --config | -p | --power | -r | --recover)
+    if [[ -z "${2:-}" ]]; then
+      __error_message "error: option '$1' needs a value"
       exit 2
-      ;;
-    # an option argument, continue
-    *)  ;;
+    fi
+    case "$1" in
+    -c | --config) configfile="$2" ;;
+    -p | --power) action="power"; target="$2" ;;
+    -r | --recover) action="recover"; target="$2" ;;
     esac
     shift
-  done
-else
+    ;;
+  -h | --help)
+    __usage
+    exit 0
+    ;;
+  -v | --version)
+    echo "$VERSION"
+    exit 0
+    ;;
+  *)
+    __error_message "Invalid option '$1'. Use --help to see the valid options"
+    exit 2
+    ;;
+  esac
+  shift
+done
+
+if [[ -z "$action" ]]; then
   __usage
   exit 1
 fi
+
+for util in kubectl curl; do
+  command -v "$util" > /dev/null || { __error_message "error: the utility '$util' is required to be installed."; exit 1; }
+done
+
+__load_config_file
+
+# A dry run keeps its own state, so it can't disturb the real one.
+statedir="$configdir"
+[[ "$dry_run" == "true" ]] && statedir="${configdir}/dry-run"
+if ! mkdir -p "$statedir"; then
+  __error_message "error: unable to create state directory: ${statedir}"
+  exit 2
+fi
+
+case "$action" in
+all) __process_all_nodes ;;
+list) __list_nodes ;;
+power) __node_power_state "$target" ;;
+recover) __node_recover_payload "$target" ;;
+esac

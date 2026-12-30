@@ -1,122 +1,68 @@
 # Node Check
 
-This BASH script is intended to check if k8s nodes are not ready and if not after set time delay issue a payload to taint the nodes and terminate any stuck pods on the nodes due to for example this known issue with ceph https://rook.io/docs/rook/v1.9/Troubleshooting/ceph-csi-common-issues/#rbd-commands.
+This Bash script alerts when a Kubernetes node is not Ready. If the node stays down **and its power is confirmed off**, it
+adds the `node.kubernetes.io/out-of-service` taint, so Kubernetes deletes the node's pods and detaches its volumes. Without
+that, pods with Ceph RWO volumes stay stuck, see
+[Rook: Ceph CSI common issues](https://rook.io/docs/rook/v1.9/Troubleshooting/ceph-csi-common-issues/#rbd-commands).
+
+Why the power check: a node can be NotReady because of a network or kubelet fault while it is still running and writing.
+Tainting it then lets its volumes attach elsewhere, which can corrupt data. When the power state is on or unknown, the script
+only alerts.
 
 This script was modeled from https://github.com/reefland
----
 
-## Features
+## Behavior
 
-* Supports both GNU and BSD date
-* Easily customized notification on results of passphrase (mailx, slack webhook, pushover, etc)
-* Customizable steps to take upon node failure and recovery
+| Situation | What happens |
+|---|---|
+| Node cordoned but Ready | Nothing |
+| Node not Ready | Alert, repeated every `node_state_retry_min` minutes |
+| Down longer than `node_state_failed_threshold`, power off (seen twice) | Taint and alert |
+| Down longer than that, power on or unknown | Alert only |
+| Node Ready again | Taint removed, retried on every run until it works |
+| Taint was added by hand | Left alone, with an alert |
+| API doesn't answer `api_failed_threshold` times in a row | Alert, no node is touched |
 
----
+## Prerequisites
 
-### Prerequisites
+* `kubectl` with a kubeconfig that may list, get and patch nodes
+* `curl`
 
-* You will need a user with a kubeconfig for the k8s cluster you wish to monitor
+## Configuration
 
-The following packages are required to be installed:
+The default location is `$HOME/.config/node-check/node-check.conf`; use `--config` for another file. See
+[examples/node-check.conf](examples/node-check.conf). It can hold secrets, so `chmod 600` it.
 
-* `expect` - this does the text parsing of SSH prompts and enters the provided passphrase.
-* `nc` - is used to detect if remote SSH ports are opened.
-* `curl` - used to send webhook notifications.
-* `strings` - used to filter non-printable characters when `--debug` mode is enabled
+The file is sourced by the script, so these functions can be replaced in it: `__send_notification()`,
+`__node_power_state()` (prints `on`, `off` or `unknown`; the default asks Intel AMT), `__node_failed_payload()` and
+`__node_recover_payload()` (must return non-zero on failure).
 
----
+### Upgrading from 0.20
 
-### Configuration
+* **Without AMT settings (or your own `__node_power_state()`) nodes are no longer tainted**, only alerted on.
+* If your config file contains its own copy of a payload function, that copy still replaces the new one: compare them.
+* `host_state_*` settings from the old example never worked; use `node_state_*`.
 
-Configuration is defined via an external configuration file.
-
-* The default location is: `$HOME/.config/node-check/node-check.conf`
-  * An alternate file can be specified with the `--config` parameter
-
-#### Example Configuration File
-
-```text
-# k8s context
-context=main
-# Webhook Notifications used in __send_notification() subroutine
-webhook="https://hooks.slack.com/<webhook_uri_here>"
-
-# Pushover
-pushover_token=<application pushover token>
-pushover_userkey=<pushover user key>
-
-# Delay in minutes to wait between notifications of node down (reduces spamming alerts)
-node_state_retry_min="59"
-
-# How many minutes must a node be down before calling __node_failed_payload()
-node_state_failed_threshold="180"
-```
-
-| Variable  | Description |
-|---        |---          |
-|`context`    | should be populate with the cluster context name from your kubeconfig file
-|`pushover_token`    | can be populated with the application token for pushover.  This allows easy notifications via Pushover. |
-|`pushover_userkey`    | can be populated with the user key for pushover.  This allows easy notifications Pushover. |
-|`webhook`    | can be populated with a webhook URL of your choice to send a notification to.  This allows easy notifications to Slack, Mattermost, etc. |
-|`node_state_retry_min` | is an integer number of how many consecutive minutes to wait before sending next alert when a node is down.  This is to help reduce the amount of spam alerts messages generated.  |
-|`node_state_failed_threshold`  | is an integer number of how many consecutive minutes a node needs to be down before sub-routine __dropbear_failed_payload() is executed. |
----
-
-### Modifications
-
-There are some routines within the script you may want to consider making modifications. Instead of editing the script directly, simply cut & paste the default routine from the script and place it in the config file (`node-check.conf`).  Customize the version within your config file.
-
-* `__send_notification()` is called to send a notification.  By default it sends a webhook notification to the URL specified in variable `$webhook`.
-  * If you would rather an email, then you can modify this to use `mailx` or some other email client.  The content of the notification is in variable `$message`.
-
-* `__node_failed_payload()` is called when node reports status other then "Ready" beyond the `node_state_failed_threshold`.
-  * Often there is nothing you can do about it, just needs a human to investigate.
-  * The example within the script shows self-hosted kubernetes nodes having a `taint` applied which notified the rest of the cluster that this node will not be available until a human does something.
-  * The example also attempts to do a force delete of any terminating pods to allow them to be rescheduled on other nodes.  Pods backed by Ceph RWO PVC will get stuck terminating preventing the pod from being able to start on another node.
-  * The variable `$node` will contain the name of the node having an issue.
-* `__node_recover_payload()` is called when node reports status "Ready" after being down.
-
----
-
-#### Installation
-
-Download a copy of the script and place it where you like. Once downloaded, you use `install`:
+## Installation
 
 ```shell
-$ sudo install node-check.sh /usr/local/bin
-
-$ ls -l /usr/local/bin/node-check.sh
-
--rwxr-xr-x 1 root root 9710 Aug 26 18:27 /usr/local/bin/node-check.sh
+sudo install node-check.sh /usr/local/bin
 ```
 
-* Create configuration file `$HOME/.config/node-check/node-check.conf` as outlined above.
-* Once configured [create systemd timer](./docs/create_systemd_timer.md) to run the node-check script as needed.
+Run `node-check.sh --all` every minute from a systemd timer or cron. Run it in **one place only** per cluster.
 
----
+Check the setup first; none of these changes anything in the cluster:
 
-### Usage Statement
-
-```text
-  node-check.sh | Version: 0.20 | 11/14/2024 | Jeffrey Gordon
-
-  Check nodes Ready status in k8s.
-  ----------------------------------------------------------------------------
-
-  This script will check all nodes in the cluster to determine if any of
-  the nodes are not "Ready". If detected, the script will run a defined failure script.
-
-  --debug           : Show expect screen scrape in progress.
-  -c, --config      : Full path and name of configuration file.
-  -a, --all         : Process all nodes.
-  -r, --recover     : Run the recovery script for a single node
-  -l, --list        : List defined nodes within the script.
-  -h, --help        : This usage statement.
-  -v, --version     : Return script version.
-
-  node-check.sh [--debug] [-c <path/name.config>] [-flags] [-a | <nodename>]
-
-  Default configuration file: /home/user/.config/node-check/node-check.conf
+```shell
+node-check.sh --list
+node-check.sh --power <node>
+node-check.sh --dry-run --all
 ```
 
----
+## Tests
+
+```shell
+tests/run.sh
+```
+
+Uses a fake `kubectl` and `curl`: no cluster is touched and nothing is sent.
