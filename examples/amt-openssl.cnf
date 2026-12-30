@@ -1,0 +1,9 @@
+# Lets curl talk to Intel AMT, whose TLS lacks secure renegotiation (OpenSSL 3 refuses that by default).
+# Used for the AMT request only (amt_openssl_conf). Combine it with --pinnedpubkey.
+openssl_conf = init
+[init]
+ssl_conf = ssl
+[ssl]
+system_default = sys
+[sys]
+Options = UnsafeLegacyServerConnect
