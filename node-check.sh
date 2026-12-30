@@ -9,7 +9,7 @@
 
 AUTHOR="Jeffrey Gordon"
 RELDATE="12/30/2026"
-VERSION="0.30"
+VERSION="0.31"
 ##############################################################################
 
 taint_key="node.kubernetes.io/out-of-service"
@@ -108,39 +108,50 @@ __get_nodes() {
 # This version asks Intel AMT over WS-Management. Needs amt_hosts, amt_user and amt_password in the configuration.
 
 __node_power_state() {
-  local node="$1" host="" entry reply enum state
+  local node="$1" host="" entry reply state
   for entry in $amt_hosts; do
     [[ "${entry%%=*}" == "$node" ]] && host="${entry#*=}"
   done
   if [[ -z "$host" || -z "$amt_password" ]]; then
+    __error_message "power state of $node: no amt_hosts entry or no amt_password in the configuration"
     echo "unknown"
     return 0
   fi
 
-  reply=$(__amt_request "$host" "Enumerate" '<n:Enumerate/>') || { echo "unknown"; return 0; }
-  enum=$(echo "$reply" | tr -d '\r\n' | sed -n 's/.*<[A-Za-z0-9]*:EnumerationContext>\([^<]*\)<.*/\1/p')
-  [[ -z "$enum" ]] && { echo "unknown"; return 0; }
-  reply=$(__amt_request "$host" "Pull" "<n:Pull><n:EnumerationContext>${enum}</n:EnumerationContext><n:MaxElements>999</n:MaxElements><n:MaxCharacters>99999</n:MaxCharacters></n:Pull>") || { echo "unknown"; return 0; }
+  if ! reply=$(__amt_get_power "$host"); then
+    __error_message "power state of $node: request to AMT at $host failed (401 = login refused)"
+    echo "unknown"
+    return 0
+  fi
   state=$(echo "$reply" | tr -d '\r\n' | sed -n 's/.*<[A-Za-z0-9]*:PowerState>\([0-9]*\)<.*/\1/p')
 
   # CIM PowerState: 2 = on, 6 = off (hard), 8 = off (soft). The rest is sleep, hibernate or a transition.
   case "$state" in
   2) echo "on" ;;
   6 | 8) echo "off" ;;
-  *) echo "unknown" ;;
+  *)
+    __error_message "power state of $node: AMT reports '${state:-nothing}', which is neither on nor off"
+    echo "unknown"
+    ;;
   esac
 }
 
-__amt_request() {
-  local host="$1" action="$2" body="$3"
+# The login goes to curl on stdin, so it doesn't show up in the process list. In a curl config, \ and " are escaped.
+# OperationTimeout: AMT 16 answers "timed out" at once when it is 15 seconds; 60 works.
+__amt_get_power() {
+  local host="$1" login="${amt_user}:${amt_password}"
   local ns="http://schemas.xmlsoap.org/ws/2004"
-  # amt_curl_options is split into words on purpose.
-  # shellcheck disable=SC2086
-  printf 'user = "%s:%s"\n' "$amt_user" "$amt_password" |
-    curl -sf --max-time 15 -K - --digest $amt_curl_options \
-      -H 'Content-Type: application/soap+xml;charset=UTF-8' \
-      --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Envelope xmlns=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:a=\"${ns}/08/addressing\" xmlns:w=\"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd\" xmlns:n=\"${ns}/09/enumeration\"><Header><a:Action>${ns}/09/enumeration/${action}</a:Action><a:To>/wsman</a:To><w:ResourceURI>http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_AssociatedPowerManagementService</w:ResourceURI><a:MessageID>1</a:MessageID><a:ReplyTo><a:Address>${ns}/08/addressing/role/anonymous</a:Address></a:ReplyTo><w:OperationTimeout>PT15S</w:OperationTimeout></Header><Body>${body}</Body></Envelope>" \
-      "${amt_scheme}://${host}:${amt_port}/wsman"
+  login=$(printf '%s' "$login" | sed 's/[\\"]/\\&/g')
+  (
+    [[ -n "$amt_openssl_conf" ]] && export OPENSSL_CONF="$amt_openssl_conf"
+    # amt_curl_options is split into words on purpose.
+    # shellcheck disable=SC2086
+    printf 'user = "%s"\n' "$login" |
+      curl -sSf --max-time 20 -K - --digest $amt_curl_options \
+        -H 'Content-Type: application/soap+xml;charset=UTF-8' \
+        --data "<?xml version=\"1.0\" encoding=\"utf-8\"?><Envelope xmlns=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:a=\"${ns}/08/addressing\" xmlns:w=\"http://schemas.dmtf.org/wbem/wsman/1/wsman.xsd\"><Header><a:Action>${ns}/09/transfer/Get</a:Action><a:To>/wsman</a:To><w:ResourceURI>http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/CIM_AssociatedPowerManagementService</w:ResourceURI><a:MessageID>1</a:MessageID><a:ReplyTo><a:Address>${ns}/08/addressing/role/anonymous</a:Address></a:ReplyTo><w:OperationTimeout>PT60S</w:OperationTimeout></Header><Body></Body></Envelope>" \
+        "${amt_scheme}://${host}:${amt_port}/wsman"
+  )
 }
 
 # Off must be seen twice, so a node that is just power cycling isn't fenced.
@@ -359,9 +370,10 @@ pushover_userkey=""
 amt_hosts=""                     # "node1=address1 node2=address2"
 amt_user="admin"
 amt_password=""
-amt_scheme="http"                # https if AMT uses TLS
-amt_port="16992"                 # 16993 with TLS
-amt_curl_options=""              # e.g. "--cacert /path/ca.pem"
+amt_scheme="https"               # http for AMT without TLS
+amt_port="16993"                 # 16992 without TLS
+amt_curl_options=""              # e.g. "--cacert /path/ca.pem", or -k with --pinnedpubkey
+amt_openssl_conf=""              # OpenSSL config used for AMT only, see examples/amt-openssl.cnf
 
 # --- [ Process Argument List ]-----------------------------------------------
 dry_run="false"

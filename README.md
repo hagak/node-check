@@ -37,6 +37,17 @@ The file is sourced by the script, so these functions can be replaced in it: `__
 `__node_power_state()` (prints `on`, `off` or `unknown`; the default asks Intel AMT), `__node_failed_payload()` and
 `__node_recover_payload()` (must return non-zero on failure).
 
+### Intel AMT
+
+* Put `amt_password` in **single quotes**: in double quotes bash changes a password that contains `$`.
+* `--power <node>` prints the reason when the state is `unknown`.
+* To pin the key of a self-signed certificate, get its hash and compare it with what you expect:
+
+  ```shell
+  openssl s_client -legacy_server_connect -connect <amt-address>:16993 </dev/null 2>/dev/null |
+    openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+  ```
+
 ### Upgrading from 0.20
 
 * **Without AMT settings (or your own `__node_power_state()`) nodes are no longer tainted**, only alerted on.

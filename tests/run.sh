@@ -17,18 +17,18 @@ esac
 K
 cat > "$bin/curl" <<'C'
 #!/bin/bash
-cat > /dev/null
+cat > "$T/curl_stdin"
 case "$*" in
 *pushover*)
   for a in "$@"; do
     case "$a" in message=*) echo "${a#message=}" >> "$T/sent" ;; esac
   done
   ;;
-*enumeration/Enumerate*)
-  [ -s "$T/power" ] || exit 7
-  echo "<g:EnumerationContext>AB-1</g:EnumerationContext>"
+*transfer/Get*)
+  echo "$OPENSSL_CONF" > "$T/openssl_conf"
+  [ -s "$T/power" ] || exit 22
+  echo "<g:PowerState>$(cat "$T/power")</g:PowerState>"
   ;;
-*enumeration/Pull*) echo "<h:PowerState>$(cat "$T/power")</h:PowerState>" ;;
 *) exit 1 ;;
 esac
 C
@@ -117,6 +117,17 @@ ok "second outage soon after the first: alerts again" '[ "$(sent)" -eq 3 ] && ! 
 new_case; nodes 'n1\tUnknown\t\n'; echo 8 > "$T/power"; echo 1 > "$S/dry-run/n1.down"; run --dry-run --all
 ok "dry run: no taint, nothing sent, real state untouched" \
   '! tainted && [ "$(sent)" -eq 0 ] && [ ! -s "$S/n1.down" ] && grep -q "DRY RUN: add taint" "$T/out"'
+
+new_case; echo 2 > "$T/power"; cat >> "$S/node-check.conf" <<'C'
+amt_password='a$b"c\d'
+amt_openssl_conf="/x/amt.cnf"
+C
+run --power n1
+ok "--power: on, password quoted for curl, own OpenSSL config" \
+  'grep -qx on "$T/out" && grep -qxF "user = \"admin:a\$b\\\"c\\\\d\"" "$T/curl_stdin" && grep -qx /x/amt.cnf "$T/openssl_conf"'
+
+new_case; run --power n1
+ok "--power: unknown gives the reason" 'grep -qx unknown "$T/out" && grep -q "request to AMT" "$T/out"'
 
 echo
 if [ "$fails" -eq 0 ]; then echo "all passed"; else echo "$fails failed"; exit 1; fi
