@@ -2,6 +2,8 @@
 # Runs node-check.sh against a fake kubectl and curl. Touches no cluster and sends nothing.
 # Works in fresh temporary directories and leaves them for the system to clean up.
 cd "$(dirname "$0")/.." || exit 1
+# With BASH_ENV (cron uses it), a profile could reset PATH and bring the real kubectl and curl back.
+unset BASH_ENV KUBECONFIG
 
 bin=$(mktemp -d) || exit 1
 cat > "$bin/kubectl" <<'K'
@@ -33,6 +35,12 @@ case "$*" in
 esac
 C
 chmod +x "$bin/kubectl" "$bin/curl"
+for cmd in kubectl curl; do
+  if [ "$(PATH="$bin:$PATH" bash -c "command -v $cmd")" != "$bin/$cmd" ]; then
+    echo "the fake $cmd is not the one that would run: stopping"
+    exit 1
+  fi
+done
 
 fails=0
 # A new fake home and cluster for each case.
